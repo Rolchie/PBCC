@@ -1,5 +1,5 @@
 const express = require('express');
-const supabase = require('../config/supabase');
+const pool = require('../config/mysql');
 const authenticateUser = require('../middleware/authMiddleware');
 
 const router = express.Router();
@@ -11,23 +11,18 @@ const router = express.Router();
 router.use(authenticateUser);
 
 router.use((req, res, next) => {
-  const role = String(req.user?.role || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, '');
+    const role = String(req.user?.role || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[\s_-]+/g, '');
 
-  if (
-    ![
-      'registrar',
-      'registrarpersonnel'
-    ].includes(role)
-  ) {
-    return res.status(403).json({
-      message: 'Registrar access is required.'
-    });
-  }
+    if (!['registrar', 'registrarpersonnel'].includes(role)) {
+        return res.status(403).json({
+            message: 'Registrar access is required.'
+        });
+    }
 
-  next();
+    next();
 });
 
 // ======================================================
@@ -35,165 +30,70 @@ router.use((req, res, next) => {
 // ======================================================
 
 function norm(value) {
-  return String(value ?? '')
-    .trim()
-    .toLowerCase();
+    return String(value ?? '').trim().toLowerCase();
 }
 
 function validId(value) {
-  const number = Number(value);
+    const number = Number(value);
 
-  return Number.isSafeInteger(number) &&
-    number > 0
-    ? number
-    : null;
-}
-
-function unique(values) {
-  return [...new Set(
-    values.filter(
-      value =>
-        value !== null &&
-        value !== undefined
-    )
-  )];
-}
-
-function mapBy(items, key) {
-  return new Map(
-    items.map(item => [
-      String(item[key]),
-      item
-    ])
-  );
+    return Number.isSafeInteger(number) && number > 0
+        ? number
+        : null;
 }
 
 function fullName(student) {
-  return [
-    student?.first_name,
-    student?.middle_name,
-    student?.last_name
-  ].filter(Boolean).join(' ');
+    return [
+        student.first_name,
+        student.middle_name,
+        student.last_name
+    ].filter(Boolean).join(' ');
 }
 
-function databaseError(error) {
-  console.error(
-    'Registrar database error:',
-    error
-  );
+function fail(status, message, extra = {}) {
+    const error = new Error(message);
 
-  return new Error(
-    'Unable to process registrar records.'
-  );
-}
+    error.http = status;
+    error.extra = extra;
 
-function fail(status, message) {
-  const error = new Error(message);
-  error.http = status;
-  throw error;
+    throw error;
 }
 
 function sendError(res, error, fallback) {
-  console.error(fallback, error);
+    if (!error.http) {
+        console.error(
+            'Registrar error:',
+            error.code || error.name
+        );
+    }
 
-  return res.status(
-    error.http || 500
-  ).json({
-    message: error.http
-      ? error.message
-      : fallback
-  });
+    return res.status(error.http || 500).json({
+        message: error.http
+            ? error.message
+            : fallback,
+
+        ...(error.extra || {})
+    });
 }
 
-async function getRows(
-  table,
-  columns,
-  ids,
-  key
-) {
-  const values = unique(ids);
+async function transaction(work) {
+    const connection = await pool.getConnection();
 
-  if (!values.length) {
-    return [];
-  }
+    try {
+        await connection.beginTransaction();
 
-  const result = [];
+        const result = await work(connection);
 
-  for (
-    let index = 0;
-    index < values.length;
-    index += 100
-  ) {
-    let offset = 0;
+        await connection.commit();
 
-    while (true) {
-      const { data, error } = await supabase
-        .from(table)
-        .select(columns)
-        .in(
-          key,
-          values.slice(index, index + 100)
-        )
-        .order(key, { ascending: true })
-        .range(offset, offset + 499);
+        return result;
 
-      if (error) {
-        throw databaseError(error);
-      }
+    } catch (error) {
+        await connection.rollback();
+        throw error;
 
-      const batch = data || [];
-
-      result.push(...batch);
-
-      if (batch.length < 500) {
-        break;
-      }
-
-      offset += batch.length;
+    } finally {
+        connection.release();
     }
-  }
-
-  return result;
-}
-
-async function getAllEnrollments() {
-  const result = [];
-
-  let offset = 0;
-
-  while (true) {
-    const { data, error } = await supabase
-      .from('enrollments')
-      .select(`
-        enrollment_id,
-        student_id,
-        offering_id,
-        enrollment_date,
-        status
-      `)
-      .in('status', ['pending', 'enrolled'])
-      .order(
-        'enrollment_id',
-        { ascending: false }
-      )
-      .range(offset, offset + 499);
-
-    if (error) {
-      throw databaseError(error);
-    }
-
-    const batch = data || [];
-
-    result.push(...batch);
-
-    if (batch.length < 500) {
-      break;
-    }
-
-    offset += batch.length;
-  }
-
-  return result;
 }
 
 // ======================================================
@@ -201,818 +101,529 @@ async function getAllEnrollments() {
 // ======================================================
 
 async function getCompatibleCurricula(
-  programId,
-  subjectIds,
-  officialCurriculumId = null
+    programId,
+    subjectIds,
+    officialCurriculumId = null,
+    db = pool
 ) {
-  if (!programId || !subjectIds.length) {
-    return [];
-  }
+    const ids = [...new Set(subjectIds.map(Number))];
 
-  const { data, error } = await supabase
-    .from('curricula')
-    .select(`
-      curriculum_id,
-      program_id,
-      curriculum_year,
-      description,
-      status
-    `)
-    .eq('program_id', programId)
-    .eq('status', 'active')
-    .order(
-      'curriculum_year',
-      { ascending: false }
-    );
-
-  if (error) {
-    throw databaseError(error);
-  }
-
-  let curricula = data || [];
-
-  // Existing students must retain their
-  // officially assigned curriculum.
-
-  if (officialCurriculumId) {
-    curricula = curricula.filter(
-      item =>
-        Number(item.curriculum_id) ===
-        Number(officialCurriculumId)
-    );
-  }
-
-  if (!curricula.length) {
-    return [];
-  }
-
-  const curriculumSubjects = await getRows(
-    'curriculum_subjects',
-    'curriculum_id, subject_id',
-    curricula.map(
-      item => item.curriculum_id
-    ),
-    'curriculum_id'
-  );
-
-  const subjectMap = new Map();
-
-  for (const item of curriculumSubjects) {
-    const key = Number(item.curriculum_id);
-
-    if (!subjectMap.has(key)) {
-      subjectMap.set(key, new Set());
+    if (!programId || !ids.length) {
+        return [];
     }
 
-    subjectMap.get(key).add(
-      Number(item.subject_id)
-    );
-  }
+    const placeholders = ids.map(() => '?').join(', ');
 
-  // Every prepared subject must belong
-  // to the selected curriculum.
+    const parameters = [programId];
 
-  return curricula.filter(curriculum => {
-    const subjects = subjectMap.get(
-      Number(curriculum.curriculum_id)
-    );
+    let officialCondition = '';
 
-    if (!subjects) {
-      return false;
+    if (officialCurriculumId) {
+        officialCondition = 'AND c.curriculum_id = ?';
+
+        parameters.push(officialCurriculumId);
     }
 
-    return subjectIds.every(
-      subjectId =>
-        subjects.has(Number(subjectId))
+    parameters.push(...ids, ids.length);
+
+    const [curricula] = await db.execute(
+        `SELECT
+            c.curriculum_id,
+            c.program_id,
+            c.curriculum_year,
+            c.description,
+            c.status
+
+         FROM curricula c
+
+         WHERE c.program_id = ?
+           AND c.status = 'active'
+
+           ${officialCondition}
+
+           AND (
+               SELECT COUNT(DISTINCT cs.subject_id)
+               FROM curriculum_subjects cs
+               WHERE cs.curriculum_id = c.curriculum_id
+                 AND cs.subject_id IN (${placeholders})
+           ) = ?
+
+         ORDER BY c.curriculum_year DESC`,
+        parameters
     );
-  });
+
+    return curricula;
 }
 
 // ======================================================
 // BUILD ENROLLMENT GROUPS
 // ======================================================
 
-async function buildEnrollmentGroups() {
-  const enrollmentRows =
-    await getAllEnrollments();
+async function buildEnrollmentGroups(
+    db = pool,
+    studentId = null,
+    periodId = null,
+    lock = false
+) {
+    const conditions = [
+        "e.status IN ('pending', 'enrolled')"
+    ];
 
-  if (!enrollmentRows.length) {
-    return [];
-  }
+    const parameters = [];
 
-  const [
-    students,
-    offerings
-  ] = await Promise.all([
-    getRows(
-      'students',
-      `
-        student_id,
-        student_no,
-        first_name,
-        middle_name,
-        last_name,
-        email,
-        program_id,
-        curriculum_id,
-        year_level,
-        student_type,
-        status
-      `,
-      unique(
-        enrollmentRows.map(
-          row => row.student_id
-        )
-      ),
-      'student_id'
-    ),
-
-    getRows(
-      'subject_offerings',
-      `
-        offering_id,
-        subject_id,
-        section_id,
-        period_id,
-        status
-      `,
-      unique(
-        enrollmentRows.map(
-          row => row.offering_id
-        )
-      ),
-      'offering_id'
-    )
-  ]);
-
-  const [
-    subjects,
-    sections,
-    periods
-  ] = await Promise.all([
-    getRows(
-      'subjects',
-      `
-        subject_id,
-        subject_code,
-        subject_title,
-        units
-      `,
-      unique(
-        offerings.map(
-          row => row.subject_id
-        )
-      ),
-      'subject_id'
-    ),
-
-    getRows(
-      'sections',
-      `
-        section_id,
-        section_code,
-        program_id,
-        year_level,
-        period_id,
-        capacity,
-        status
-      `,
-      unique(
-        offerings.map(
-          row => row.section_id
-        )
-      ),
-      'section_id'
-    ),
-
-    getRows(
-      'academic_periods',
-      `
-        period_id,
-        school_year,
-        semester,
-        status
-      `,
-      unique(
-        offerings.map(
-          row => row.period_id
-        )
-      ),
-      'period_id'
-    )
-  ]);
-
-  // Include programs belonging to sections.
-  //
-  // Pending unassigned students do not yet
-  // have an official program_id.
-
-  const programIds = unique([
-    ...students.map(
-      row => row.program_id
-    ),
-
-    ...sections.map(
-      row => row.program_id
-    )
-  ]);
-
-  const programs = await getRows(
-    'programs',
-    `
-      program_id,
-      program_code,
-      program_name,
-      status
-    `,
-    programIds,
-    'program_id'
-  );
-
-  const studentMap = mapBy(
-    students,
-    'student_id'
-  );
-
-  const offeringMap = mapBy(
-    offerings,
-    'offering_id'
-  );
-
-  const subjectMap = mapBy(
-    subjects,
-    'subject_id'
-  );
-
-  const sectionMap = mapBy(
-    sections,
-    'section_id'
-  );
-
-  const periodMap = mapBy(
-    periods,
-    'period_id'
-  );
-
-  const programMap = mapBy(
-    programs,
-    'program_id'
-  );
-
-  const groups = new Map();
-
-  for (const enrollment of enrollmentRows) {
-    const student = studentMap.get(
-      String(enrollment.student_id)
-    );
-
-    const offering = offeringMap.get(
-      String(enrollment.offering_id)
-    );
-
-    if (!student || !offering) {
-      throw new Error(
-        'Enrollment contains missing related records.'
-      );
+    if (studentId !== null) {
+        conditions.push('e.student_id = ?');
+        parameters.push(studentId);
     }
 
-    const subject = subjectMap.get(
-      String(offering.subject_id)
-    );
-
-    const section = sectionMap.get(
-      String(offering.section_id)
-    );
-
-    const period = periodMap.get(
-      String(offering.period_id)
-    );
-
-    // The enrollment program is determined
-    // through the selected section.
-    //
-    // This also preserves the program
-    // associated with historical enrollments.
-
-    const selectedProgramId =
-      section?.program_id ??
-      student.program_id ??
-      null;
-
-    const program = programMap.get(
-      String(selectedProgramId)
-    );
-
-    const key = [
-      enrollment.student_id,
-      offering.period_id,
-      offering.section_id,
-      norm(enrollment.status)
-    ].join(':');
-
-    if (!groups.has(key)) {
-      groups.set(key, {
-        group_id: key,
-
-        student_id:
-          enrollment.student_id,
-
-        student_no:
-          student.student_no,
-
-        student_name:
-          fullName(student),
-
-        email:
-          student.email,
-
-        year_level:
-          student.year_level,
-
-        student_type:
-          student.student_type,
-
-        student_status:
-          student.status,
-
-        official_program_id:
-          student.program_id,
-
-        official_curriculum_id:
-          student.curriculum_id,
-
-        is_unassigned:
-          student.program_id == null,
-
-        program_id:
-          selectedProgramId,
-
-        program_code:
-          program?.program_code || '—',
-
-        program_name:
-          program?.program_name || '—',
-
-        program_status:
-          program?.status || '',
-
-        period_id:
-          offering.period_id,
-
-        school_year:
-          period?.school_year || '—',
-
-        semester:
-          period?.semester || '—',
-
-        period_status:
-          period?.status || '',
-
-        section_id:
-          offering.section_id,
-
-        section_code:
-          section?.section_code || '—',
-
-        section_year_level:
-          section?.year_level ?? null,
-
-        section_period_id:
-          section?.period_id ?? null,
-
-        section_status:
-          section?.status || '',
-
-        status:
-          enrollment.status,
-
-        subjects: [],
-
-        subject_count: 0,
-
-        total_units: 0,
-
-        enrollment_ids: []
-      });
+    if (periodId !== null) {
+        conditions.push('o.period_id = ?');
+        parameters.push(periodId);
     }
 
-    const group = groups.get(key);
+    const [rows] = await db.execute(
+        `SELECT
+            e.enrollment_id,
+            e.student_id,
+            e.offering_id,
 
-    group.subjects.push({
-      enrollment_id:
-        enrollment.enrollment_id,
+            DATE_FORMAT(
+                e.enrollment_date,
+                '%Y-%m-%d'
+            ) AS enrollment_date,
 
-      offering_id:
-        enrollment.offering_id,
+            e.status AS enrollment_status,
 
-      subject_id:
-        offering.subject_id,
+            s.student_no,
+            s.first_name,
+            s.middle_name,
+            s.last_name,
+            s.email,
+            s.year_level,
+            s.student_type,
+            s.status AS student_status,
 
-      subject_code:
-        subject?.subject_code || '—',
+            s.program_id AS official_program_id,
+            s.curriculum_id AS official_curriculum_id,
 
-      subject_title:
-        subject?.subject_title ||
-        'Unknown Subject',
+            COALESCE(
+                sec.program_id,
+                s.program_id
+            ) AS program_id,
 
-      units:
-        Number(subject?.units || 0),
+            p.program_code,
+            p.program_name,
+            p.status AS program_status,
 
-      offering_status:
-        offering.status,
+            o.period_id,
+            ap.school_year,
+            ap.semester,
+            ap.status AS period_status,
 
-      status:
-        enrollment.status,
+            o.section_id,
+            sec.section_code,
+            sec.year_level AS section_year_level,
+            sec.period_id AS section_period_id,
+            sec.status AS section_status,
 
-      enrollment_date:
-        enrollment.enrollment_date
-    });
+            o.subject_id,
+            o.status AS offering_status,
 
-    group.enrollment_ids.push(
-      enrollment.enrollment_id
+            sub.subject_code,
+            sub.subject_title,
+            sub.units
+
+         FROM enrollments e
+
+         INNER JOIN students s
+            ON e.student_id = s.student_id
+
+         INNER JOIN subject_offerings o
+            ON e.offering_id = o.offering_id
+
+         LEFT JOIN subjects sub
+            ON o.subject_id = sub.subject_id
+
+         LEFT JOIN sections sec
+            ON o.section_id = sec.section_id
+
+         LEFT JOIN academic_periods ap
+            ON o.period_id = ap.period_id
+
+         LEFT JOIN programs p
+            ON p.program_id = COALESCE(
+                sec.program_id,
+                s.program_id
+            )
+
+         WHERE ${conditions.join(' AND ')}
+
+         ORDER BY e.enrollment_id DESC
+
+         ${lock ? 'FOR UPDATE' : ''}`,
+        parameters
     );
 
-    group.total_units += Number(
-      subject?.units || 0
-    );
+    const groups = new Map();
 
-    group.subject_count += 1;
-  }
+    for (const row of rows) {
+        const key = [
+            row.student_id,
+            row.period_id,
+            row.section_id,
+            norm(row.enrollment_status)
+        ].join(':');
 
-  return [...groups.values()].map(
-    group => ({
-      ...group,
+        if (!groups.has(key)) {
+            groups.set(key, {
+                group_id: key,
 
-      subjects: group.subjects.sort(
-        (a, b) =>
-          String(a.subject_code).localeCompare(
-            String(b.subject_code),
-            undefined,
-            { numeric: true }
-          )
-      )
-    })
-  );
+                student_id: row.student_id,
+                student_no: row.student_no,
+                student_name: fullName(row),
+                email: row.email,
+
+                year_level: row.year_level,
+                student_type: row.student_type,
+                student_status: row.student_status,
+
+                official_program_id:
+                    row.official_program_id,
+
+                official_curriculum_id:
+                    row.official_curriculum_id,
+
+                is_unassigned:
+                    row.official_program_id == null,
+
+                program_id: row.program_id,
+                program_code: row.program_code || '—',
+                program_name: row.program_name || '—',
+                program_status: row.program_status || '',
+
+                period_id: row.period_id,
+                school_year: row.school_year || '—',
+                semester: row.semester || '—',
+                period_status: row.period_status || '',
+
+                section_id: row.section_id,
+                section_code: row.section_code || '—',
+                section_year_level: row.section_year_level,
+                section_period_id: row.section_period_id,
+                section_status: row.section_status || '',
+
+                status: row.enrollment_status,
+
+                subjects: [],
+                subject_count: 0,
+                total_units: 0,
+                enrollment_ids: []
+            });
+        }
+
+        const group = groups.get(key);
+
+        group.subjects.push({
+            enrollment_id: row.enrollment_id,
+            offering_id: row.offering_id,
+            subject_id: row.subject_id,
+
+            subject_code:
+                row.subject_code || '—',
+
+            subject_title:
+                row.subject_title || 'Unknown Subject',
+
+            units: Number(row.units || 0),
+
+            offering_status: row.offering_status,
+            status: row.enrollment_status,
+            enrollment_date: row.enrollment_date
+        });
+
+        group.enrollment_ids.push(row.enrollment_id);
+
+        group.subject_count += 1;
+        group.total_units += Number(row.units || 0);
+    }
+
+    return [...groups.values()].map(group => ({
+        ...group,
+
+        subjects: group.subjects.sort(
+            (a, b) =>
+                String(a.subject_code).localeCompare(
+                    String(b.subject_code),
+                    undefined,
+                    { numeric: true }
+                )
+        )
+    }));
 }
 
 // ======================================================
 // REGISTRAR DASHBOARD
+// GET /api/registrar/dashboard
 // ======================================================
 
 router.get('/dashboard', async (req, res) => {
-  try {
-    const groups =
-      await buildEnrollmentGroups();
+    try {
+        const [
+            groups,
+            [studentRows],
+            [periods]
+        ] = await Promise.all([
+            buildEnrollmentGroups(),
 
-    const pending = groups.filter(
-      group =>
-        norm(group.status) === 'pending'
-    );
+            pool.execute(
+                'SELECT COUNT(*) AS total FROM students'
+            ),
 
-    const confirmed = groups.filter(
-      group =>
-        norm(group.status) === 'enrolled'
-    );
+            pool.execute(
+                `SELECT
+                    period_id,
+                    school_year,
+                    semester,
+                    status
 
-    const { count, error } = await supabase
-      .from('students')
-      .select('student_id', {
-        count: 'exact',
-        head: true
-      });
+                 FROM academic_periods
 
-    if (error) {
-      throw databaseError(error);
+                 WHERE status = 'active'
+
+                 ORDER BY period_id DESC
+
+                 LIMIT 1`
+            )
+        ]);
+
+        const pending = groups.filter(
+            group => norm(group.status) === 'pending'
+        );
+
+        const confirmed = groups.filter(
+            group => norm(group.status) === 'enrolled'
+        );
+
+        return res.json({
+            pending_reviews: pending.length,
+
+            confirmed_enrollments: confirmed.length,
+
+            student_records:
+                Number(studentRows[0].total),
+
+            active_period: periods[0] || null,
+
+            recent_pending: pending.slice(0, 5)
+        });
+
+    } catch (error) {
+        return sendError(
+            res,
+            error,
+            'Unable to load registrar dashboard.'
+        );
     }
-
-    const {
-      data: activePeriods,
-      error: periodError
-    } = await supabase
-      .from('academic_periods')
-      .select(`
-        period_id,
-        school_year,
-        semester,
-        status
-      `)
-      .eq('status', 'active')
-      .order(
-        'period_id',
-        { ascending: false }
-      );
-
-    if (periodError) {
-      throw databaseError(periodError);
-    }
-
-    return res.json({
-      pending_reviews:
-        pending.length,
-
-      confirmed_enrollments:
-        confirmed.length,
-
-      student_records:
-        count || 0,
-
-      active_period:
-        activePeriods?.[0] || null,
-
-      recent_pending:
-        pending.slice(0, 5)
-    });
-  } catch (error) {
-    return sendError(
-      res,
-      error,
-      'Unable to load registrar dashboard.'
-    );
-  }
 });
 
 // ======================================================
 // PENDING ENROLLMENT REVIEWS
 // ======================================================
 
-router.get(
-  '/enrollment-reviews',
-  async (req, res) => {
+router.get('/enrollment-reviews', async (req, res) => {
     try {
-      const groups =
-        await buildEnrollmentGroups();
+        const groups = await buildEnrollmentGroups();
 
-      const pending = groups.filter(
-        group =>
-          norm(group.status) === 'pending'
-      );
+        return res.json({
+            reviews: groups.filter(
+                group => norm(group.status) === 'pending'
+            )
+        });
 
-      return res.json({
-        reviews: pending
-      });
     } catch (error) {
-      return sendError(
-        res,
-        error,
-        'Unable to load enrollment reviews.'
-      );
+        return sendError(
+            res,
+            error,
+            'Unable to load enrollment reviews.'
+        );
     }
-  }
-);
+});
 
 // ======================================================
-// AVAILABLE CURRICULA FOR ENROLLMENT CONFIRMATION
+// AVAILABLE CURRICULA
 // ======================================================
 
 router.get(
-  '/enrollment-reviews/curricula',
-  async (req, res) => {
-    try {
-      const studentId = validId(
-        req.query.student_id
-      );
+    '/enrollment-reviews/curricula',
+    async (req, res) => {
+        try {
+            const studentId =
+                validId(req.query.student_id);
 
-      const periodId = validId(
-        req.query.period_id
-      );
+            const periodId =
+                validId(req.query.period_id);
 
-      const sectionId = validId(
-        req.query.section_id
-      );
+            const sectionId =
+                validId(req.query.section_id);
 
-      if (
-        !studentId ||
-        !periodId ||
-        !sectionId
-      ) {
-        fail(
-          400,
-          'Valid student, period and section are required.'
-        );
-      }
+            if (!studentId || !periodId || !sectionId) {
+                fail(
+                    400,
+                    'Valid student, period and section are required.'
+                );
+            }
 
-      const groups =
-        await buildEnrollmentGroups();
+            const groups = await buildEnrollmentGroups(
+                pool,
+                studentId,
+                periodId
+            );
 
-      const group = groups.find(
-        item =>
-          Number(item.student_id) === studentId &&
-          Number(item.period_id) === periodId &&
-          Number(item.section_id) === sectionId &&
-          norm(item.status) === 'pending'
-      );
+            const group = groups.find(
+                item =>
+                    Number(item.section_id) === sectionId &&
+                    norm(item.status) === 'pending'
+            );
 
-      if (!group) {
-        fail(
-          404,
-          'Pending enrollment was not found.'
-        );
-      }
+            if (!group) {
+                fail(
+                    404,
+                    'Pending enrollment was not found.'
+                );
+            }
 
-      const curricula =
-        await getCompatibleCurricula(
-          group.program_id,
+            const curricula =
+                await getCompatibleCurricula(
+                    group.program_id,
 
-          group.subjects.map(
-            item => item.subject_id
-          ),
+                    group.subjects.map(
+                        subject => subject.subject_id
+                    ),
 
-          group.official_curriculum_id
-        );
+                    group.official_curriculum_id
+                );
 
-      return res.json({
-        student_id:
-          studentId,
+            return res.json({
+                student_id: studentId,
 
-        program_id:
-          group.program_id,
+                program_id: group.program_id,
 
-        official_curriculum_id:
-          group.official_curriculum_id,
+                official_curriculum_id:
+                    group.official_curriculum_id,
 
-        curricula,
+                curricula,
 
-        requires_selection:
-          curricula.length > 1,
+                requires_selection:
+                    curricula.length > 1,
 
-        suggested_curriculum_id:
-          curricula.length === 1
-            ? curricula[0].curriculum_id
-            : null
-      });
-    } catch (error) {
-      return sendError(
-        res,
-        error,
-        'Unable to retrieve compatible curricula.'
-      );
+                suggested_curriculum_id:
+                    curricula.length === 1
+                        ? curricula[0].curriculum_id
+                        : null
+            });
+
+        } catch (error) {
+            return sendError(
+                res,
+                error,
+                'Unable to retrieve compatible curricula.'
+            );
+        }
     }
-  }
 );
 
 // ======================================================
 // CONFIRMED ENROLLMENT RECORDS
 // ======================================================
 
-router.get(
-  '/enrollment-records',
-  async (req, res) => {
+router.get('/enrollment-records', async (req, res) => {
     try {
-      const groups =
-        await buildEnrollmentGroups();
+        const groups = await buildEnrollmentGroups();
 
-      return res.json({
-        records: groups.filter(
-          group =>
-            norm(group.status) === 'enrolled'
-        )
-      });
+        return res.json({
+            records: groups.filter(
+                group => norm(group.status) === 'enrolled'
+            )
+        });
+
     } catch (error) {
-      return sendError(
-        res,
-        error,
-        'Unable to load enrollment records.'
-      );
+        return sendError(
+            res,
+            error,
+            'Unable to load enrollment records.'
+        );
     }
-  }
-);
+});
 
 // ======================================================
 // STUDENT RECORDS
 // ======================================================
 
 router.get('/students', async (req, res) => {
-  try {
-    const students = [];
+    try {
+        const [students] = await pool.execute(`
+            SELECT
+                s.student_id,
+                s.student_no,
+                s.first_name,
+                s.middle_name,
+                s.last_name,
+                s.email,
+                s.program_id,
+                s.curriculum_id,
+                s.year_level,
+                s.student_type,
+                s.status,
 
-    let offset = 0;
+                p.program_code,
+                p.program_name,
 
-    while (true) {
-      const { data, error } = await supabase
-        .from('students')
-        .select(`
-          student_id,
-          student_no,
-          first_name,
-          middle_name,
-          last_name,
-          email,
-          program_id,
-          curriculum_id,
-          year_level,
-          student_type,
-          status
-        `)
-        .order(
-          'last_name',
-          { ascending: true }
-        )
-        .order(
-          'student_id',
-          { ascending: true }
-        )
-        .range(offset, offset + 499);
+                c.curriculum_year,
 
-      if (error) {
-        throw databaseError(error);
-      }
+                c.description AS curriculum_description
 
-      const batch = data || [];
+            FROM students s
 
-      students.push(...batch);
+            LEFT JOIN programs p
+                ON s.program_id = p.program_id
 
-      if (batch.length < 500) {
-        break;
-      }
+            LEFT JOIN curricula c
+                ON s.curriculum_id = c.curriculum_id
 
-      offset += batch.length;
+            ORDER BY
+                s.last_name IS NULL,
+                s.last_name ASC,
+                s.student_id ASC
+        `);
+
+        return res.json({
+            students: students.map(student => ({
+                ...student,
+
+                student_name:
+                    fullName(student),
+
+                program_code:
+                    student.program_code || '—',
+
+                program_name:
+                    student.program_name || 'Not assigned',
+
+                curriculum_year:
+                    student.curriculum_year || null,
+
+                curriculum_description:
+                    student.curriculum_description || null
+            }))
+        });
+
+    } catch (error) {
+        return sendError(
+            res,
+            error,
+            'Unable to load student records.'
+        );
     }
-
-    const [
-      programs,
-      curricula
-    ] = await Promise.all([
-      getRows(
-        'programs',
-        `
-          program_id,
-          program_code,
-          program_name
-        `,
-        unique(
-          students.map(
-            row => row.program_id
-          )
-        ),
-        'program_id'
-      ),
-
-      getRows(
-        'curricula',
-        `
-          curriculum_id,
-          curriculum_year,
-          description
-        `,
-        unique(
-          students.map(
-            row => row.curriculum_id
-          )
-        ),
-        'curriculum_id'
-      )
-    ]);
-
-    const programMap = mapBy(
-      programs,
-      'program_id'
-    );
-
-    const curriculumMap = mapBy(
-      curricula,
-      'curriculum_id'
-    );
-
-    return res.json({
-      students: students.map(student => {
-        const program = programMap.get(
-          String(student.program_id)
-        );
-
-        const curriculum = curriculumMap.get(
-          String(student.curriculum_id)
-        );
-
-        return {
-          ...student,
-
-          student_name:
-            fullName(student),
-
-          program_code:
-            program?.program_code || '—',
-
-          program_name:
-            program?.program_name ||
-            'Not assigned',
-
-          curriculum_year:
-            curriculum?.curriculum_year ||
-            null,
-
-          curriculum_description:
-            curriculum?.description ||
-            null
-        };
-      })
-    });
-  } catch (error) {
-    return sendError(
-      res,
-      error,
-      'Unable to load student records.'
-    );
-  }
 });
 
 // ======================================================
@@ -1020,548 +631,460 @@ router.get('/students', async (req, res) => {
 // ======================================================
 
 router.post(
-  '/enrollment-reviews/confirm',
-  async (req, res) => {
-    try {
-      const {
-        student_id,
-        period_id,
-        section_id,
-        curriculum_id
-      } = req.body || {};
+    '/enrollment-reviews/confirm',
+    async (req, res) => {
+        try {
+            const {
+                student_id,
+                period_id,
+                section_id,
+                curriculum_id
+            } = req.body || {};
 
-      const studentId =
-        validId(student_id);
+            const studentId = validId(student_id);
+            const periodId = validId(period_id);
+            const sectionId = validId(section_id);
 
-      const periodId =
-        validId(period_id);
+            const requestedCurriculumId =
+                validId(curriculum_id);
 
-      const sectionId =
-        validId(section_id);
+            if (!studentId || !periodId || !sectionId) {
+                fail(
+                    400,
+                    'Valid student, period and section are required.'
+                );
+            }
 
-      const requestedCurriculumId =
-        validId(curriculum_id);
+            if (
+                curriculum_id != null &&
+                curriculum_id !== '' &&
+                !requestedCurriculumId
+            ) {
+                fail(400, 'Invalid curriculum selection.');
+            }
 
-      if (
-        !studentId ||
-        !periodId ||
-        !sectionId
-      ) {
-        fail(
-          400,
-          'Valid student, period and section are required.'
-        );
-      }
+            const result = await transaction(
+                async connection => {
 
-      if (
-        curriculum_id != null &&
-        curriculum_id !== '' &&
-        !requestedCurriculumId
-      ) {
-        fail(
-          400,
-          'Invalid curriculum selection.'
-        );
-      }
+                    // Lock the student profile.
 
-      // Retrieve current enrollment records.
+                    const [students] =
+                        await connection.execute(
+                            `SELECT student_id
+                             FROM students
+                             WHERE student_id = ?
+                             FOR UPDATE`,
+                            [studentId]
+                        );
 
-      const groups =
-        await buildEnrollmentGroups();
+                    if (!students.length) {
+                        fail(404, 'Student record not found.');
+                    }
 
-      const studentPeriodGroups =
-        groups.filter(
-          group =>
-            Number(group.student_id) === studentId &&
-            Number(group.period_id) === periodId
-        );
+                    const groups =
+                        await buildEnrollmentGroups(
+                            connection,
+                            studentId,
+                            periodId,
+                            true
+                        );
 
-      const pendingGroups =
-        studentPeriodGroups.filter(
-          group =>
-            norm(group.status) === 'pending'
-        );
+                    const pendingGroups = groups.filter(
+                        group =>
+                            norm(group.status) === 'pending'
+                    );
 
-      if (!pendingGroups.length) {
-        fail(
-          409,
-          'No pending enrollment remains. Refresh the page.'
-        );
-      }
+                    if (!pendingGroups.length) {
+                        fail(
+                            409,
+                            'No pending enrollment remains. Refresh the page.'
+                        );
+                    }
 
-      // Prevent mixed-section enrollment.
+                    if (
+                        groups.some(
+                            group =>
+                                Number(group.section_id) !==
+                                sectionId
+                        )
+                    ) {
+                        fail(
+                            409,
+                            'The student has subjects in multiple sections. Resolve the conflict before confirmation.'
+                        );
+                    }
 
-      if (
-        studentPeriodGroups.some(
-          group =>
-            Number(group.section_id) !== sectionId
-        )
-      ) {
-        fail(
-          409,
-          'The student has subjects in multiple sections. Resolve the conflict before confirmation.'
-        );
-      }
+                    const group = pendingGroups.find(
+                        item =>
+                            Number(item.section_id) ===
+                            sectionId
+                    );
 
-      const group = pendingGroups.find(
-        item =>
-          Number(item.section_id) === sectionId
-      );
+                    if (
+                        !group ||
+                        !group.enrollment_ids.length
+                    ) {
+                        fail(
+                            404,
+                            'Pending subject load was not found.'
+                        );
+                    }
 
-      if (
-        !group ||
-        !group.enrollment_ids.length
-      ) {
-        fail(
-          404,
-          'Pending subject load was not found.'
-        );
-      }
+                    // Validate academic period.
 
-      // ==================================================
-      // VALIDATE ACADEMIC PERIOD
-      // ==================================================
+                    if (norm(group.period_status) !== 'active') {
+                        fail(
+                            400,
+                            'Enrollment cannot be confirmed for an inactive academic period.'
+                        );
+                    }
 
-      if (
-        norm(group.period_status) !== 'active'
-      ) {
-        fail(
-          400,
-          'Enrollment cannot be confirmed for an inactive academic period.'
-        );
-      }
+                    // Validate student information.
 
-      // ==================================================
-      // VALIDATE STUDENT INFORMATION
-      // ==================================================
+                    const yearLevel =
+                        validId(group.year_level);
 
-      const yearLevel = validId(
-        group.year_level
-      );
+                    const studentType =
+                        String(group.student_type || '').trim();
 
-      const studentType = String(
-        group.student_type || ''
-      ).trim();
+                    if (!yearLevel) {
+                        fail(
+                            400,
+                            'Student has no recorded year level.'
+                        );
+                    }
 
-      if (!yearLevel) {
-        fail(
-          400,
-          'Student has no recorded year level.'
-        );
-      }
+                    if (!studentType) {
+                        fail(
+                            400,
+                            'Student has no recorded student type.'
+                        );
+                    }
 
-      if (!studentType) {
-        fail(
-          400,
-          'Student has no recorded student type.'
-        );
-      }
+                    if (
+                        !['pending', 'active'].includes(
+                            norm(group.student_status)
+                        )
+                    ) {
+                        fail(
+                            409,
+                            'Student status does not permit enrollment confirmation.'
+                        );
+                    }
 
-      if (
-        !['pending', 'active'].includes(
-          norm(group.student_status)
-        )
-      ) {
-        fail(
-          409,
-          'Student status does not permit enrollment confirmation.'
-        );
-      }
+                    // Validate section.
 
-      // ==================================================
-      // VALIDATE SECTION
-      // ==================================================
+                    if (norm(group.section_status) !== 'active') {
+                        fail(
+                            400,
+                            'The selected section is inactive.'
+                        );
+                    }
 
-      if (
-        norm(group.section_status) !== 'active'
-      ) {
-        fail(
-          400,
-          'The selected section is inactive.'
-        );
-      }
+                    if (
+                        Number(group.section_period_id) !==
+                        periodId
+                    ) {
+                        fail(
+                            409,
+                            'Section does not belong to the selected academic period.'
+                        );
+                    }
 
-      if (
-        Number(group.section_period_id) !==
-        periodId
-      ) {
-        fail(
-          409,
-          'Section does not belong to the selected academic period.'
-        );
-      }
+                    if (
+                        Number(group.section_year_level) !==
+                        yearLevel
+                    ) {
+                        fail(
+                            409,
+                            'Section year level does not match the student year level.'
+                        );
+                    }
 
-      if (
-        Number(group.section_year_level) !==
-        yearLevel
-      ) {
-        fail(
-          409,
-          'Section year level does not match the student year level.'
-        );
-      }
+                    // Determine the official program.
 
-      // ==================================================
-      // DETERMINE OFFICIAL PROGRAM
-      // ==================================================
+                    const programId =
+                        validId(group.program_id);
 
-      const programId = validId(
-        group.program_id
-      );
+                    if (!programId) {
+                        fail(
+                            400,
+                            'Unable to determine the selected program.'
+                        );
+                    }
 
-      if (!programId) {
-        fail(
-          400,
-          'Unable to determine the selected program.'
-        );
-      }
+                    if (norm(group.program_status) !== 'active') {
+                        fail(
+                            400,
+                            'The selected program is inactive.'
+                        );
+                    }
 
-      if (
-        norm(group.program_status) !== 'active'
-      ) {
-        fail(
-          400,
-          'The selected program is inactive.'
-        );
-      }
+                    const officialProgramId =
+                        validId(group.official_program_id);
 
-      const officialProgramId = validId(
-        group.official_program_id
-      );
+                    if (
+                        officialProgramId &&
+                        officialProgramId !== programId
+                    ) {
+                        fail(
+                            409,
+                            'The prepared enrollment does not match the official student program.'
+                        );
+                    }
 
-      if (
-        officialProgramId &&
-        officialProgramId !== programId
-      ) {
-        fail(
-          409,
-          'The prepared enrollment does not match the official student program.'
-        );
-      }
+                    if (
+                        !officialProgramId &&
+                        norm(group.student_status) !== 'pending'
+                    ) {
+                        fail(
+                            409,
+                            'An unassigned student must have pending status.'
+                        );
+                    }
 
-      if (
-        !officialProgramId &&
-        norm(group.student_status) !== 'pending'
-      ) {
-        fail(
-          409,
-          'An unassigned student must have pending status.'
-        );
-      }
+                    // Validate subject offerings.
 
-      // ==================================================
-      // VALIDATE SUBJECT OFFERINGS
-      // ==================================================
+                    if (
+                        group.subjects.some(
+                            subject =>
+                                norm(subject.offering_status) !==
+                                'active'
+                        )
+                    ) {
+                        fail(
+                            409,
+                            'One or more subject offerings are inactive.'
+                        );
+                    }
 
-      if (
-        group.subjects.some(
-          subject =>
-            norm(subject.offering_status) !==
-            'active'
-        )
-      ) {
-        fail(
-          409,
-          'One or more subject offerings are inactive.'
-        );
-      }
+                    const subjectIds = groups
+                        .flatMap(item => item.subjects)
+                        .map(subject => Number(subject.subject_id));
 
-      const allPeriodSubjects =
-        studentPeriodGroups.flatMap(
-          item => item.subjects
-        );
+                    if (
+                        new Set(subjectIds).size !==
+                        subjectIds.length
+                    ) {
+                        fail(
+                            409,
+                            'Duplicate subjects exist in this enrollment.'
+                        );
+                    }
 
-      const subjectIds =
-        allPeriodSubjects.map(
-          subject => Number(subject.subject_id)
-        );
+                    // Determine the official curriculum.
 
-      if (
-        new Set(subjectIds).size !==
-        subjectIds.length
-      ) {
-        fail(
-          409,
-          'Duplicate subjects exist in this enrollment.'
-        );
-      }
+                    const officialCurriculumId =
+                        validId(group.official_curriculum_id);
 
-      // ==================================================
-      // DETERMINE OFFICIAL CURRICULUM
-      // ==================================================
+                    if (
+                        officialCurriculumId &&
+                        requestedCurriculumId &&
+                        officialCurriculumId !==
+                            requestedCurriculumId
+                    ) {
+                        fail(
+                            409,
+                            'The selected curriculum does not match the official student curriculum.'
+                        );
+                    }
 
-      const officialCurriculumId = validId(
-        group.official_curriculum_id
-      );
+                    const compatibleCurricula =
+                        await getCompatibleCurricula(
+                            programId,
+                            subjectIds,
+                            officialCurriculumId,
+                            connection
+                        );
 
-      if (
-        officialCurriculumId &&
-        requestedCurriculumId &&
-        officialCurriculumId !==
-          requestedCurriculumId
-      ) {
-        fail(
-          409,
-          'The selected curriculum does not match the official student curriculum.'
-        );
-      }
+                    if (!compatibleCurricula.length) {
+                        fail(
+                            409,
+                            'No active curriculum matches the prepared subject load.'
+                        );
+                    }
 
-      const compatibleCurricula =
-        await getCompatibleCurricula(
-          programId,
-          subjectIds,
-          officialCurriculumId
-        );
+                    let selectedCurriculum = null;
 
-      if (!compatibleCurricula.length) {
-        fail(
-          409,
-          'No active curriculum matches the prepared subject load.'
-        );
-      }
+                    const effectiveCurriculumId =
+                        officialCurriculumId ||
+                        requestedCurriculumId;
 
-      let selectedCurriculum = null;
+                    if (effectiveCurriculumId) {
+                        selectedCurriculum =
+                            compatibleCurricula.find(
+                                item =>
+                                    Number(item.curriculum_id) ===
+                                    effectiveCurriculumId
+                            );
 
-      const effectiveCurriculumId =
-        officialCurriculumId ||
-        requestedCurriculumId;
+                    } else if (
+                        compatibleCurricula.length === 1
+                    ) {
+                        selectedCurriculum =
+                            compatibleCurricula[0];
 
-      if (effectiveCurriculumId) {
-        selectedCurriculum =
-          compatibleCurricula.find(
-            item =>
-              Number(item.curriculum_id) ===
-              effectiveCurriculumId
-          );
-      } else if (
-        compatibleCurricula.length === 1
-      ) {
-        selectedCurriculum =
-          compatibleCurricula[0];
-      } else {
-        return res.status(409).json({
-          code: 'CURRICULUM_SELECTION_REQUIRED',
+                    } else {
+                        fail(
+                            409,
+                            'Multiple curricula match the prepared subjects. Select the correct curriculum before confirmation.',
+                            {
+                                code: 'CURRICULUM_SELECTION_REQUIRED',
+                                curricula: compatibleCurricula
+                            }
+                        );
+                    }
 
-          message:
-            'Multiple curricula match the prepared subjects. Select the correct curriculum before confirmation.',
+                    if (!selectedCurriculum) {
+                        fail(
+                            400,
+                            'Selected curriculum is not compatible with the prepared subjects.'
+                        );
+                    }
 
-          curricula:
-            compatibleCurricula
-        });
-      }
+                    const selectedCurriculumId =
+                        Number(selectedCurriculum.curriculum_id);
 
-      if (!selectedCurriculum) {
-        fail(
-          400,
-          'Selected curriculum is not compatible with the prepared subjects.'
-        );
-      }
+                    // Update the existing student profile.
 
-      const selectedCurriculumId = Number(
-        selectedCurriculum.curriculum_id
-      );
+                    await connection.execute(
+                        `UPDATE students
+                         SET program_id = ?,
+                             curriculum_id = ?,
+                             status = 'active'
 
-      // ==================================================
-      // OFFICIALLY UPDATE STUDENT PROFILE
-      // ==================================================
+                         WHERE student_id = ?`,
+                        [
+                            programId,
+                            selectedCurriculumId,
+                            studentId
+                        ]
+                    );
 
-      // Preserve the permanent student number,
-      // existing year level and student type.
-      //
-      // No new student profile is created.
+                    // Confirm all prepared subjects.
 
-      let profileQuery = supabase
-        .from('students')
-        .update({
-          program_id: programId,
+                    const ids =
+                        group.enrollment_ids;
 
-          curriculum_id:
-            selectedCurriculumId,
+                    const placeholders =
+                        ids.map(() => '?').join(', ');
 
-          status: 'active'
-        })
-        .eq('student_id', studentId)
-        .eq('year_level', yearLevel)
-        .eq('student_type', studentType)
-        .eq(
-          'status',
-          group.student_status
-        );
+                    const [updated] =
+                        await connection.execute(
+                            `UPDATE enrollments
+                             SET status = 'enrolled'
 
-      // Ensure academic assignment has not
-      // changed since the enrollment was reviewed.
+                             WHERE enrollment_id IN (
+                                 ${placeholders}
+                             )
 
-      profileQuery =
-        officialProgramId === null
-          ? profileQuery.is(
-              'program_id',
-              null
-            )
-          : profileQuery.eq(
-              'program_id',
-              officialProgramId
+                             AND student_id = ?
+                             AND status = 'pending'`,
+                            [...ids, studentId]
+                        );
+
+                    if (
+                        updated.affectedRows !== ids.length
+                    ) {
+                        fail(
+                            409,
+                            'Some enrollment records changed during confirmation. Refresh and review the current enrollment status.',
+                            {
+                                code: 'CONFIRMATION_CONFLICT'
+                            }
+                        );
+                    }
+
+                    const [updatedStudents] =
+                        await connection.execute(
+                            `SELECT
+                                student_id,
+                                student_no,
+                                program_id,
+                                curriculum_id,
+                                year_level,
+                                student_type,
+                                status
+
+                             FROM students
+
+                             WHERE student_id = ?`,
+                            [studentId]
+                        );
+
+                    const [confirmedEnrollments] =
+                        await connection.execute(
+                            `SELECT
+                                enrollment_id,
+                                student_id,
+                                offering_id,
+                                status
+
+                             FROM enrollments
+
+                             WHERE enrollment_id IN (
+                                 ${placeholders}
+                             )`,
+                            ids
+                        );
+
+                    const student = updatedStudents[0];
+
+                    return {
+                        message:
+                            'Student enrollment confirmed successfully.',
+
+                        confirmed_subjects:
+                            confirmedEnrollments.length,
+
+                        student_id: studentId,
+
+                        student_no: student.student_no,
+
+                        program_id: programId,
+
+                        program_code: group.program_code,
+
+                        curriculum_id: selectedCurriculumId,
+
+                        curriculum_year:
+                            selectedCurriculum.curriculum_year,
+
+                        year_level: yearLevel,
+
+                        student_type: studentType,
+
+                        period_id: periodId,
+
+                        school_year: group.school_year,
+
+                        semester: group.semester,
+
+                        section_id: sectionId,
+
+                        section_code: group.section_code,
+
+                        student_status: 'active',
+
+                        enrollment_status: 'enrolled',
+
+                        student,
+
+                        enrollments: confirmedEnrollments
+                    };
+                }
             );
 
-      profileQuery =
-        officialCurriculumId === null
-          ? profileQuery.is(
-              'curriculum_id',
-              null
-            )
-          : profileQuery.eq(
-              'curriculum_id',
-              officialCurriculumId
+            return res.json(result);
+
+        } catch (error) {
+            return sendError(
+                res,
+                error,
+                'Unable to confirm enrollment.'
             );
-
-      const {
-        data: updatedStudent,
-        error: studentError
-      } = await profileQuery.select(`
-        student_id,
-        student_no,
-        program_id,
-        curriculum_id,
-        year_level,
-        student_type,
-        status
-      `);
-
-      if (studentError) {
-        throw databaseError(studentError);
-      }
-
-      if (
-        !updatedStudent ||
-        updatedStudent.length !== 1
-      ) {
-        fail(
-          409,
-          'Student academic information changed during confirmation. Refresh and review again.'
-        );
-      }
-
-      // ==================================================
-      // CONFIRM PREPARED SUBJECTS
-      // ==================================================
-
-      const {
-        data: updated,
-        error: enrollmentError
-      } = await supabase
-        .from('enrollments')
-        .update({
-          status: 'enrolled'
-        })
-        .in(
-          'enrollment_id',
-          group.enrollment_ids
-        )
-        .eq('student_id', studentId)
-        .eq('status', 'pending')
-        .select(`
-          enrollment_id,
-          student_id,
-          offering_id,
-          status
-        `);
-
-      if (enrollmentError) {
-        console.error(
-          'Enrollment confirmation failed after profile update:',
-          enrollmentError
-        );
-
-        return res.status(500).json({
-          code: 'PARTIAL_CONFIRMATION',
-
-          message:
-            'Student academic information was saved, but subject confirmation failed. Refresh and review the enrollment before retrying.'
-        });
-      }
-
-      if (
-        !updated ||
-        updated.length !==
-          group.enrollment_ids.length
-      ) {
-        return res.status(409).json({
-          code: 'CONFIRMATION_CONFLICT',
-
-          message:
-            'Some enrollment records changed during confirmation. Refresh and review the current enrollment status.'
-        });
-      }
-
-      // ==================================================
-      // SUCCESSFUL CONFIRMATION
-      // ==================================================
-
-      return res.json({
-        message:
-          'Student enrollment confirmed successfully.',
-
-        confirmed_subjects:
-          updated.length,
-
-        student_id:
-          studentId,
-
-        student_no:
-          updatedStudent[0].student_no,
-
-        program_id:
-          programId,
-
-        program_code:
-          group.program_code,
-
-        curriculum_id:
-          selectedCurriculumId,
-
-        curriculum_year:
-          selectedCurriculum.curriculum_year,
-
-        year_level:
-          yearLevel,
-
-        student_type:
-          studentType,
-
-        period_id:
-          periodId,
-
-        school_year:
-          group.school_year,
-
-        semester:
-          group.semester,
-
-        section_id:
-          sectionId,
-
-        section_code:
-          group.section_code,
-
-        student_status:
-          'active',
-
-        enrollment_status:
-          'enrolled',
-
-        student:
-          updatedStudent[0],
-
-        enrollments:
-          updated
-      });
-    } catch (error) {
-      return sendError(
-        res,
-        error,
-        'Unable to confirm enrollment.'
-      );
+        }
     }
-  }
 );
 
 module.exports = router;

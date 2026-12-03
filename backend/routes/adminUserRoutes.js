@@ -1,20 +1,19 @@
-
 const express = require('express');
+const crypto = require('crypto');
 
-const supabase = require('../config/supabase');
+const pool = require('../config/mysql');
 const authenticateUser = require('../middleware/authMiddleware');
 const requireRole = require('../middleware/roleMiddleware');
+const { hashPassword } = require('../utils/auth');
 
 const router = express.Router();
 
-const INITIAL_PASSWORD = 'ChangeMe1!';
-
 const VALID_ROLES = [
-  'Student',
-  'Faculty',
-  'Registrar Personnel',
-  'Program Office Personnel',
-  'Administrator'
+    'Student',
+    'Faculty',
+    'Registrar Personnel',
+    'Program Office Personnel',
+    'Administrator'
 ];
 
 const VALID_STATUSES = ['active', 'inactive'];
@@ -22,515 +21,594 @@ const VALID_STATUSES = ['active', 'inactive'];
 const VALID_YEAR_LEVELS = [1, 2, 3, 4];
 
 const VALID_STUDENT_TYPES = [
-  'Incoming',
-  'Continuing',
-  'Returning',
-  'Transferee',
-  'Shiftee'
+    'Incoming',
+    'Continuing',
+    'Returning',
+    'Transferee',
+    'Shiftee'
 ];
 
-const USER_COLUMNS =
-  'user_id, auth_user_id, username, first_name, middle_name, last_name, role, status, must_change_password';
+const USER_COLUMNS = `
+    user_id,
+    auth_user_id,
+    username,
+    first_name,
+    middle_name,
+    last_name,
+    role,
+    status,
+    must_change_password
+`;
 
 router.use(
-  authenticateUser,
-  requireRole('Administrator')
+    authenticateUser,
+    requireRole('Administrator')
 );
 
+// ========================================
+// HELPER FUNCTIONS
+// ========================================
+
 function normalizeStatus(status) {
-  return typeof status === 'string'
-    ? status.trim().toLowerCase()
-    : '';
+    return typeof status === 'string'
+        ? status.trim().toLowerCase()
+        : '';
 }
 
-function utcTimestamp() {
-  return new Date()
-    .toISOString()
-    .replace('T', ' ')
-    .replace('Z', '');
+function cleanText(value) {
+    return typeof value === 'string'
+        ? value.trim()
+        : '';
 }
 
-async function writeAuditLog(actorId, action, recordId) {
-  const { error } = await supabase
-    .from('audit_logs')
-    .insert({
-      user_id: actorId,
-      action,
-      table_name: 'users',
-      record_id: recordId,
-      timestamp: utcTimestamp()
-    });
-
-  if (error) {
-    console.error('Audit log insert failed:', error);
-    return false;
-  }
-
-  return true;
+function publicUser(user) {
+    return {
+        ...user,
+        must_change_password:
+            Number(user.must_change_password) === 1
+    };
 }
 
-// GET /api/admin/users
-router.get('/', async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .select(USER_COLUMNS)
-      .order('user_id', { ascending: false });
+function fail(status, message) {
+    const error = new Error(message);
+    error.httpStatus = status;
+    throw error;
+}
 
-    if (error) {
-      console.error('Fetch users error:', error);
-
-      return res.status(500).json({
-        message: 'Failed to retrieve user accounts.'
-      });
-    }
-
-    return res.status(200).json({
-      message: 'User accounts retrieved successfully.',
-      users: data || []
-    });
-  } catch (error) {
-    console.error('List users error:', error);
-
-    return res.status(500).json({
-      message: 'Failed to retrieve user accounts.'
-    });
-  }
-});
-
-// POST /api/admin/users
-router.post('/', async (req, res) => {
-  try {
-    const {
-      first_name,
-      middle_name,
-      last_name,
-      email,
-      role,
-      year_level,
-      student_type
-    } = req.body || {};
-
-    const cleanFirstName =
-      typeof first_name === 'string'
-        ? first_name.trim()
-        : '';
-
-    const cleanMiddleName =
-      typeof middle_name === 'string'
-        ? middle_name.trim()
-        : '';
-
-    const cleanLastName =
-      typeof last_name === 'string'
-        ? last_name.trim()
-        : '';
-
-    const cleanEmail =
-      typeof email === 'string'
-        ? email.trim().toLowerCase()
-        : '';
-
-    if (!cleanFirstName || !cleanLastName) {
-      return res.status(400).json({
-        message: 'First name and last name are required.'
-      });
-    }
-
-    if (
-      cleanFirstName.length > 100 ||
-      cleanMiddleName.length > 100 ||
-      cleanLastName.length > 100
-    ) {
-      return res.status(400).json({
-        message:
-          'Each name field must contain no more than 100 characters.'
-      });
-    }
-
-    if (!cleanEmail) {
-      return res.status(400).json({
-        message: 'Email address is required.'
-      });
-    }
-
-    if (
-      cleanEmail.length > 100 ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)
-    ) {
-      return res.status(400).json({
-        message: 'Please enter a valid email address.'
-      });
-    }
-
-    if (!VALID_ROLES.includes(role)) {
-      return res.status(400).json({
-        message: 'Invalid PBCC user role.'
-      });
-    }
-
-    let cleanYearLevel = null;
-    let cleanStudentType = null;
-
-    // Validate student-specific fields.
-    if (role === 'Student') {
-      cleanYearLevel =
-        typeof year_level === 'number' ||
-        typeof year_level === 'string'
-          ? Number(year_level)
-          : null;
-
-      cleanStudentType =
-        typeof student_type === 'string'
-          ? student_type.trim()
-          : '';
-
-      if (!VALID_YEAR_LEVELS.includes(cleanYearLevel)) {
-        return res.status(400).json({
-          message: 'Please select a valid year level.'
+function handleError(res, error, fallback) {
+    if (error.httpStatus) {
+        return res.status(error.httpStatus).json({
+            message: error.message
         });
-      }
+    }
 
-      if (!VALID_STUDENT_TYPES.includes(cleanStudentType)) {
-        return res.status(400).json({
-          message: 'Please select a valid student type.'
+    if (error.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({
+            message: 'A conflicting account or record already exists.'
         });
-      }
     }
 
-    // Check whether the email already exists.
-    const {
-      data: existingUser,
-      error: lookupError
-    } = await supabase
-      .from('users')
-      .select('user_id')
-      .eq('username', cleanEmail)
-      .maybeSingle();
-
-    if (lookupError) {
-      console.error('User lookup error:', lookupError);
-
-      return res.status(500).json({
-        message: 'Unable to verify existing accounts.'
-      });
-    }
-
-    if (existingUser) {
-      return res.status(409).json({
-        message: 'An account with this email already exists.'
-      });
-    }
-
-    // Create the Supabase Authentication account.
-    const {
-      data: authData,
-      error: authError
-    } = await supabase.auth.admin.createUser({
-      email: cleanEmail,
-      password: INITIAL_PASSWORD,
-      email_confirm: true
-    });
-
-    if (authError || !authData?.user) {
-      console.error(
-        'Supabase Auth creation error:',
-        authError
-      );
-
-      return res.status(400).json({
-        message:
-          'Unable to create authentication account. The email may already be registered.'
-      });
-    }
-
-    const authUserId = authData.user.id;
-
-    // Create the application account and complete
-    // its student profile in one database transaction.
-    const {
-      data: accountData,
-      error: insertError
-    } = await supabase.rpc('create_pbcc_user', {
-      p_auth_user_id: authUserId,
-      p_username: cleanEmail,
-      p_first_name: cleanFirstName,
-      p_middle_name: cleanMiddleName || null,
-      p_last_name: cleanLastName,
-      p_role: role,
-      p_year_level: cleanYearLevel,
-      p_student_type: cleanStudentType
-    });
-
-    if (insertError) {
-      console.error(
-        'PBCC account creation error:',
-        insertError
-      );
-
-      // Remove the authentication account when
-      // PostgreSQL explicitly rejects the transaction.
-      // For uncertain network failures, avoid deleting
-      // an account that may have been committed.
-      if (
-        insertError.code &&
-        /^[0-9A-Z]{5}$/.test(insertError.code) &&
-        !insertError.code.startsWith('08')
-      ) {
-        const { error: cleanupError } =
-          await supabase.auth.admin.deleteUser(authUserId);
-
-        if (cleanupError) {
-          console.error(
-            'Auth account cleanup failed:',
-            cleanupError
-          );
-        }
-      } else {
-        console.error(
-          'Account creation outcome requires verification:',
-          authUserId
-        );
-      }
-
-      return res.status(500).json({
-        message:
-          'The PBCC account could not be confirmed. Please contact the system administrator.'
-      });
-    }
-
-    if (!accountData?.user) {
-      console.error(
-        'Unexpected account creation response:',
-        authUserId
-      );
-
-      return res.status(500).json({
-        message: 'Account creation requires verification.'
-      });
-    }
-
-    const applicationUser = accountData.user;
-    const student = accountData.student || null;
-
-    const auditLogged = await writeAuditLog(
-      req.user.user_id,
-      'CREATE_USER',
-      applicationUser.user_id
+    console.error(
+        'Administrator operation failed:',
+        error.code || error.name
     );
 
-    return res.status(201).json({
-      message: auditLogged
-        ? role === 'Student'
-          ? 'Student account and profile created successfully.'
-          : 'User account created successfully.'
-        : 'Account created, but its audit log could not be saved.',
-      user: applicationUser,
-      student,
-      auditLogged
-    });
-  } catch (error) {
-    console.error('Create user error:', error);
-
     return res.status(500).json({
-      message: 'Failed to create user account.'
+        message: fallback
     });
-  }
+}
+
+async function transaction(work) {
+    const connection = await pool.getConnection();
+
+    try {
+        await connection.beginTransaction();
+
+        const result = await work(connection);
+
+        await connection.commit();
+
+        return result;
+
+    } catch (error) {
+        await connection.rollback();
+        throw error;
+
+    } finally {
+        connection.release();
+    }
+}
+
+async function writeAuditLog(
+    connection,
+    actorId,
+    action,
+    recordId
+) {
+    await connection.execute(
+        `INSERT INTO audit_logs (
+            user_id,
+            action,
+            table_name,
+            record_id,
+            timestamp
+        )
+        VALUES (?, ?, 'users', ?, UTC_TIMESTAMP(6))`,
+        [actorId, action, recordId]
+    );
+}
+
+// ========================================
+// GET ALL USER ACCOUNTS
+// GET /api/admin/users
+// ========================================
+
+router.get('/', async (req, res) => {
+    try {
+        const [users] = await pool.execute(
+            `SELECT ${USER_COLUMNS}
+             FROM users
+             ORDER BY user_id DESC`
+        );
+
+        return res.status(200).json({
+            message: 'User accounts retrieved successfully.',
+            users: users.map(publicUser)
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            'Failed to retrieve user accounts.'
+        );
+    }
 });
 
+// ========================================
+// CREATE USER ACCOUNT
+// POST /api/admin/users
+// ========================================
+
+router.post('/', async (req, res) => {
+    try {
+        const {
+            first_name,
+            middle_name,
+            last_name,
+            email,
+            role,
+            year_level,
+            student_type
+        } = req.body || {};
+
+        const cleanFirstName = cleanText(first_name);
+        const cleanMiddleName = cleanText(middle_name);
+        const cleanLastName = cleanText(last_name);
+        const cleanEmail = cleanText(email).toLowerCase();
+
+        if (!cleanFirstName || !cleanLastName) {
+            fail(
+                400,
+                'First name and last name are required.'
+            );
+        }
+
+        if (
+            cleanFirstName.length > 100 ||
+            cleanMiddleName.length > 100 ||
+            cleanLastName.length > 100
+        ) {
+            fail(
+                400,
+                'Each name field must contain no more than 100 characters.'
+            );
+        }
+
+        if (
+            !cleanEmail ||
+            cleanEmail.length > 100 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)
+        ) {
+            fail(
+                400,
+                'Please enter a valid email address.'
+            );
+        }
+
+        if (!VALID_ROLES.includes(role)) {
+            fail(400, 'Invalid PBCC user role.');
+        }
+
+        let cleanYearLevel = null;
+        let cleanStudentType = null;
+
+        // Validate student-specific information.
+
+        if (role === 'Student') {
+            cleanYearLevel = Number(year_level);
+            cleanStudentType = cleanText(student_type);
+
+            if (!VALID_YEAR_LEVELS.includes(cleanYearLevel)) {
+                fail(
+                    400,
+                    'Please select a valid year level.'
+                );
+            }
+
+            if (!VALID_STUDENT_TYPES.includes(cleanStudentType)) {
+                fail(
+                    400,
+                    'Please select a valid student type.'
+                );
+            }
+        }
+
+        // Generate a unique temporary password.
+
+        const temporaryPassword = crypto
+            .randomBytes(24)
+            .toString('base64url');
+
+        const passwordHash = await hashPassword(
+            temporaryPassword
+        );
+
+        const result = await transaction(
+            async connection => {
+
+                // Check for duplicate email.
+
+                const [existingUsers] =
+                    await connection.execute(
+                        `SELECT user_id
+                         FROM users
+                         WHERE LOWER(username) = LOWER(?)
+                         LIMIT 1`,
+                        [cleanEmail]
+                    );
+
+                if (existingUsers.length > 0) {
+                    fail(
+                        409,
+                        'An account with this email already exists.'
+                    );
+                }
+
+                // Create the application user.
+
+                const [insert] = await connection.execute(
+                    `INSERT INTO users (
+                        username,
+                        password_hash,
+                        first_name,
+                        middle_name,
+                        last_name,
+                        role,
+                        status,
+                        must_change_password,
+                        created_at,
+                        updated_at
+                    )
+                    VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        'active',
+                        TRUE,
+                        UTC_TIMESTAMP(6),
+                        UTC_TIMESTAMP(6)
+                    )`,
+                    [
+                        cleanEmail,
+                        passwordHash,
+                        cleanFirstName,
+                        cleanMiddleName || null,
+                        cleanLastName,
+                        role
+                    ]
+                );
+
+                const userId = insert.insertId;
+
+                let student = null;
+
+                // The existing MySQL trigger creates
+                // the student profile automatically.
+
+                if (role === 'Student') {
+
+                    const [profiles] =
+                        await connection.execute(
+                            `SELECT student_id
+                             FROM students
+                             WHERE user_id = ?
+                             FOR UPDATE`,
+                            [userId]
+                        );
+
+                    if (profiles.length !== 1) {
+                        fail(
+                            500,
+                            'Automatic student profile creation failed.'
+                        );
+                    }
+
+                    await connection.execute(
+                        `UPDATE students
+                         SET year_level = ?,
+                             student_type = ?
+                         WHERE user_id = ?`,
+                        [
+                            cleanYearLevel,
+                            cleanStudentType,
+                            userId
+                        ]
+                    );
+
+                    const [studentRows] =
+                        await connection.execute(
+                            `SELECT *
+                             FROM students
+                             WHERE user_id = ?`,
+                            [userId]
+                        );
+
+                    student = studentRows[0];
+                }
+
+                // Retrieve the newly created account.
+
+                const [users] = await connection.execute(
+                    `SELECT ${USER_COLUMNS}
+                     FROM users
+                     WHERE user_id = ?`,
+                    [userId]
+                );
+
+                // Record account creation in the audit log.
+
+                await writeAuditLog(
+                    connection,
+                    req.user.user_id,
+                    'CREATE_USER',
+                    userId
+                );
+
+                return {
+                    user: publicUser(users[0]),
+                    student
+                };
+            }
+        );
+
+        res.set('Cache-Control', 'no-store');
+
+        return res.status(201).json({
+            message: role === 'Student'
+                ? 'Student account and profile created successfully.'
+                : 'User account created successfully.',
+            user: result.user,
+            student: result.student,
+            temporary_password: temporaryPassword,
+            auditLogged: true
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            'Failed to create user account.'
+        );
+    }
+});
+
+// ========================================
+// UPDATE USER ACCOUNT
 // PATCH /api/admin/users/:userId
+// ========================================
+
 router.patch('/:userId', async (req, res) => {
-  try {
-    const userId = Number(req.params.userId);
+    try {
+        const userId = Number(req.params.userId);
 
-    if (
-      !Number.isSafeInteger(userId) ||
-      userId <= 0
-    ) {
-      return res.status(400).json({
-        message: 'Invalid user ID.'
-      });
+        if (
+            !Number.isSafeInteger(userId) ||
+            userId <= 0
+        ) {
+            fail(400, 'Invalid user ID.');
+        }
+
+        const body = req.body || {};
+
+        const allowedFields = ['role', 'status'];
+
+        if (
+            Object.keys(body).some(
+                key => !allowedFields.includes(key)
+            )
+        ) {
+            fail(
+                400,
+                'Only user role and account status can be edited.'
+            );
+        }
+
+        const updates = {};
+
+        if (body.role !== undefined) {
+
+            if (!VALID_ROLES.includes(body.role)) {
+                fail(400, 'Invalid PBCC user role.');
+            }
+
+            updates.role = body.role;
+        }
+
+        if (body.status !== undefined) {
+
+            const cleanStatus = normalizeStatus(
+                body.status
+            );
+
+            if (!VALID_STATUSES.includes(cleanStatus)) {
+                fail(400, 'Invalid account status.');
+            }
+
+            updates.status = cleanStatus;
+        }
+
+        if (Object.keys(updates).length === 0) {
+            fail(
+                400,
+                'No valid account changes were provided.'
+            );
+        }
+
+        const result = await transaction(
+            async connection => {
+
+                const [users] = await connection.execute(
+                    `SELECT ${USER_COLUMNS}
+                     FROM users
+                     WHERE user_id = ?
+                     FOR UPDATE`,
+                    [userId]
+                );
+
+                if (users.length !== 1) {
+                    fail(404, 'User account not found.');
+                }
+
+                const targetUser = users[0];
+
+                // Protect the administrator's own account.
+
+                if (Number(req.user.user_id) === userId) {
+                    if (
+                        (
+                            updates.role &&
+                            updates.role !== 'Administrator'
+                        ) ||
+                        (
+                            updates.status &&
+                            updates.status !== 'active'
+                        )
+                    ) {
+                        fail(
+                            403,
+                            'You cannot deactivate or remove your own Administrator access.'
+                        );
+                    }
+                }
+
+                const roleChanged =
+                    updates.role !== undefined &&
+                    updates.role !== targetUser.role;
+
+                const statusChanged =
+                    updates.status !== undefined &&
+                    updates.status !==
+                        normalizeStatus(targetUser.status);
+
+                // Student accounts require academic details.
+
+                if (
+                    roleChanged &&
+                    updates.role === 'Student'
+                ) {
+                    fail(
+                        400,
+                        'Changing an existing account to Student requires a separate academic profile setup.'
+                    );
+                }
+
+                if (!roleChanged && !statusChanged) {
+                    return {
+                        message: 'No account changes were necessary.',
+                        user: publicUser(targetUser),
+                        auditLogged: true
+                    };
+                }
+
+                const fields = [];
+                const values = [];
+
+                if (roleChanged) {
+                    fields.push('role = ?');
+                    values.push(updates.role);
+                }
+
+                if (statusChanged) {
+                    fields.push('status = ?');
+                    values.push(updates.status);
+                }
+
+                fields.push(
+                    'updated_at = UTC_TIMESTAMP(6)'
+                );
+
+                values.push(userId);
+
+                await connection.execute(
+                    `UPDATE users
+                     SET ${fields.join(', ')}
+                     WHERE user_id = ?`,
+                    values
+                );
+
+                // Revoke existing sessions following
+                // account role or status changes.
+
+                await connection.execute(
+                    `UPDATE auth_sessions
+                     SET revoked_at = UTC_TIMESTAMP(6)
+                     WHERE user_id = ?
+                       AND revoked_at IS NULL`,
+                    [userId]
+                );
+
+                if (roleChanged) {
+                    await writeAuditLog(
+                        connection,
+                        req.user.user_id,
+                        'UPDATE_USER_ROLE',
+                        userId
+                    );
+                }
+
+                if (statusChanged) {
+                    await writeAuditLog(
+                        connection,
+                        req.user.user_id,
+                        'UPDATE_USER_STATUS',
+                        userId
+                    );
+                }
+
+                const [updatedUsers] =
+                    await connection.execute(
+                        `SELECT ${USER_COLUMNS}
+                         FROM users
+                         WHERE user_id = ?`,
+                        [userId]
+                    );
+
+                return {
+                    message: 'User account updated successfully.',
+                    user: publicUser(updatedUsers[0]),
+                    auditLogged: true
+                };
+            }
+        );
+
+        return res.status(200).json(result);
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            'Failed to update user account.'
+        );
     }
-
-    const body = req.body || {};
-    const allowedFields = ['role', 'status'];
-
-    if (
-      Object.keys(body).some(
-        (key) => !allowedFields.includes(key)
-      )
-    ) {
-      return res.status(400).json({
-        message:
-          'Only user role and account status can be edited.'
-      });
-    }
-
-    const { role, status } = body;
-    const updates = {};
-
-    if (role !== undefined) {
-      if (!VALID_ROLES.includes(role)) {
-        return res.status(400).json({
-          message: 'Invalid PBCC user role.'
-        });
-      }
-
-      updates.role = role;
-    }
-
-    if (status !== undefined) {
-      const cleanStatus = normalizeStatus(status);
-
-      if (!VALID_STATUSES.includes(cleanStatus)) {
-        return res.status(400).json({
-          message: 'Invalid account status.'
-        });
-      }
-
-      updates.status = cleanStatus;
-    }
-
-    if (Object.keys(updates).length === 0) {
-      return res.status(400).json({
-        message: 'No valid account changes were provided.'
-      });
-    }
-
-    const {
-      data: targetUser,
-      error: lookupError
-    } = await supabase
-      .from('users')
-      .select(USER_COLUMNS)
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (lookupError) {
-      console.error('User lookup error:', lookupError);
-
-      return res.status(500).json({
-        message: 'Unable to retrieve the selected account.'
-      });
-    }
-
-    if (!targetUser) {
-      return res.status(404).json({
-        message: 'User account not found.'
-      });
-    }
-
-    // Protect the Administrator's own access.
-    if (Number(req.user.user_id) === userId) {
-      if (
-        (
-          updates.role &&
-          updates.role !== 'Administrator'
-        ) ||
-        (
-          updates.status &&
-          updates.status !== 'active'
-        )
-      ) {
-        return res.status(403).json({
-          message:
-            'You cannot deactivate or remove your own Administrator access.'
-        });
-      }
-    }
-
-    const roleChanged =
-      updates.role !== undefined &&
-      updates.role !== targetUser.role;
-
-    const statusChanged =
-      updates.status !== undefined &&
-      updates.status !==
-        normalizeStatus(targetUser.status);
-
-    // Prevent conversion to Student without
-    // completing the required academic details.
-    if (roleChanged && updates.role === 'Student') {
-      return res.status(400).json({
-        message:
-          'Changing an existing account to Student requires a separate academic profile setup.'
-      });
-    }
-
-    if (!roleChanged && !statusChanged) {
-      return res.status(200).json({
-        message: 'No account changes were necessary.',
-        user: targetUser,
-        auditLogged: true
-      });
-    }
-
-    const actualUpdates = {};
-
-    if (roleChanged) {
-      actualUpdates.role = updates.role;
-    }
-
-    if (statusChanged) {
-      actualUpdates.status = updates.status;
-    }
-
-    const {
-      data: updatedUser,
-      error: updateError
-    } = await supabase
-      .from('users')
-      .update(actualUpdates)
-      .eq('user_id', userId)
-      .select(USER_COLUMNS)
-      .single();
-
-    if (updateError) {
-      console.error('Update user error:', updateError);
-
-      return res.status(500).json({
-        message: 'Failed to update user account.'
-      });
-    }
-
-    const auditResults = [];
-
-    if (roleChanged) {
-      auditResults.push(
-        await writeAuditLog(
-          req.user.user_id,
-          'UPDATE_USER_ROLE',
-          userId
-        )
-      );
-    }
-
-    if (statusChanged) {
-      auditResults.push(
-        await writeAuditLog(
-          req.user.user_id,
-          'UPDATE_USER_STATUS',
-          userId
-        )
-      );
-    }
-
-    const auditLogged = auditResults.every(Boolean);
-
-    return res.status(200).json({
-      message: auditLogged
-        ? 'User account updated successfully.'
-        : 'User account updated, but one or more audit logs could not be saved.',
-      user: updatedUser,
-      auditLogged
-    });
-  } catch (error) {
-    console.error('Update user error:', error);
-
-    return res.status(500).json({
-      message: 'Failed to update user account.'
-    });
-  }
 });
 
 module.exports = router;
